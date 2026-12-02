@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# check_cluster-v2
+# check-ckuster
 # Menú interactivo y ejecución directa para chequeos rápidos del clúster OpenShift
 
 # Colores
@@ -30,17 +30,42 @@ ejecutar_opcion() {
             /usr/local/bin/check-etcd-health.sh
             ;;
         2)
-            echo -e "\n🚨 Listando pods fallando:"
-            echo -e "NAMESPACE\tPOD\tREASON"
-            oc get pods --all-namespaces -o json \
-                | jq -r '.items[] | select(.status.containerStatuses[]?.state.waiting != null) | "\(.metadata.namespace)\t\(.metadata.name)\t\(.status.containerStatuses[].state.waiting.reason)"' \
-                | while IFS=$'\t' read -r ns pod reason; do
-                    if [[ "$reason" == "CrashLoopBackOff" || "$reason" == "ImagePullBackOff" ]]; then
-                        echo -e "${RED}${ns}\t${pod}\t${reason}${NC}"
-                    else
-                        echo -e "$ns\t$pod\t$reason"
-                    fi
-                  done
+            echo -e "\n🚨 Listando pods con fallas (Waiting / Terminated con error)..."
+            pods_fallando=$(
+                oc get pods --all-namespaces -o json \
+                | jq -r '
+                  .items[] as $pod |
+                  $pod.status.containerStatuses[]? |
+                  if .state.waiting != null and (.state.waiting.reason // "") != "ContainerCreating" and (.state.waiting.reason // "") != "PodInitializing" then
+                    [
+                      $pod.metadata.namespace,
+                      $pod.metadata.name,
+                      "Waiting",
+                      (.state.waiting.reason // "Unknown")
+                    ] | @tsv
+                  elif .state.terminated != null and ((.state.terminated.exitCode // 0) != 0 or ((.state.terminated.reason // "") | test("Error|OOMKilled|ContainerStatusUnknown|Evicted"))) then
+                    [
+                      $pod.metadata.namespace,
+                      $pod.metadata.name,
+                      "Terminated",
+                      (
+                        ((.state.terminated.reason // "Terminated") +
+                         (if .state.terminated.exitCode != null then " (exit \(.state.terminated.exitCode))" else "" end))
+                      )
+                    ] | @tsv
+                  else
+                    empty
+                  end
+                '
+            )
+
+            if [ -z "$pods_fallando" ]; then
+                echo -e "${GREEN}✅ No se detectaron pods con fallas en Waiting o Terminated${NC}"
+            else
+                while IFS=$'\t' read -r ns pod state detail; do
+                    echo -e "${RED}${ns}\t${pod}\t${state}\t${detail}${NC}"
+                done <<< "$pods_fallando"
+            fi
             ;;
         3)
             echo -e "\n📊 Uso de CPU por nodo:"
@@ -73,11 +98,11 @@ ejecutar_opcion() {
             echo -e "\nVerificar estado routers de ingress"
             oc get po -n openshift-ingress -o wide
             ;;
-        9) 
+        9)
             echo -e "\nVerficar estado pods de image-registry"
             oc get po -n openshift-image-registry -o wide | grep -i "image-registry"
             ;;
-        10) 
+        10)
             echo -e "\nVerificar machine config pools"
             oc get mcp
             ;;
